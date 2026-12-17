@@ -10,6 +10,7 @@ A small network relay built on [LightNet](https://github.com/edgegap/server-samp
 | `relay-server/` | The relay: a .NET 8 console app built from the same LightNet sources, and its Dockerfile. |
 | `tanks/` | Unity 6 project (6000.0.54f1) from [edgegap/netcode-game-sample-unity-mirror-tanks](https://github.com/edgegap/netcode-game-sample-unity-mirror-tanks) with `Assets/Tanks/`: the game on all four netcodes. |
 | `e2e.sh` | Automated test: two Tanks clients through the relay, on each netcode. |
+| `scripts/edgegap-setup.*` | One script for the Edgegap side: registry, app version, matchmaker, through the API. |
 | `matchmaker-config.json`, `e2e-matchmaker.sh` | Optional [Edgegap matchmaker](#optional-edgegap-matchmaker) config, and its automated test. |
 
 ## Pick the netcode
@@ -151,12 +152,40 @@ The profile in [`matchmaker-config.json`](matchmaker-config.json) is built for i
 
 Backfill needs two variables on the app version: `MATCHMAKER_URL` and `MATCHMAKER_TOKEN` (the matchmaker's API URL and Auth Token, the same client-safe values the game uses). Without them the relay logs `backfill: off` and its rooms never take late players. The code is in `relay-server/MatchBackfill.cs` and `relay-server/RelayServer.cs`, following the Edgegap Unity SDK's backfill flow.
 
-Set it up:
+### Set up with the API
 
-1. Push the relay image and create an app version as in [On Edgegap](#on-edgegap), with the port named `relay`.
-2. In the Edgegap dashboard, **Matchmaker > Create Matchmaker**: upload [`matchmaker-config.json`](matchmaker-config.json) (matchmaker 3.3.3, profile `casual`, 10 s for backfill first, then 2 to 4 players, latency rule, 30 s ticket expiration) after setting `application.name` and `version` to your app version, then **Create and Start**.
-3. For backfill, add `MATCHMAKER_URL` and `MATCHMAKER_TOKEN` (the matchmaker's API URL and Auth Token) as environment variables on the app version. Optional: `RELAY_MATCH_MAX_PLAYERS`, `RELAY_MAX_ROOMS`, `RELAY_SOLO_ROOM_SECONDS`.
-4. In `tanks/Assets/Tanks/Resources/TanksSettings.asset`, turn on `useMatchmaker` and paste the matchmaker's **API URL** and **Auth Token** (the token is safe to ship in a game: it gives no access to the Edgegap account). Or, on the command line: `-matchmaker URL -matchmakerToken TOKEN`, and `-findMatch` to search at start.
+One script does the Edgegap side with `EDGEGAP_API_TOKEN` (dashboard: User Settings > Tokens) and Docker: it builds the relay image, creates the registry, pushes with short-lived credentials (deleted afterwards), creates the app `lightnet-relay` and a version named by UTC time with the ports `relay` (7777 TCP/UDP) and `relay-ws` (7778 WS, TLS Upgrade), creates the matchmaker from [`matchmaker-config.json`](matchmaker-config.json) (matchmaker 3.3.3, profile `casual`, 10 s for backfill first, then 2 to 4 players, latency rule, 30 s ticket expiration), starts it, puts `MATCHMAKER_URL` and `MATCHMAKER_TOKEN` on the version for backfill, and prints the matchmaker's URL and token. It is safe to run again: it reuses what exists.
+
+```bash
+export EDGEGAP_API_TOKEN="token <your API token>"
+./scripts/edgegap-setup.sh            # or: node scripts/edgegap-setup.mjs
+```
+
+```powershell
+$env:EDGEGAP_API_TOKEN = "token <your API token>"
+./scripts/edgegap-setup.ps1
+```
+
+Options: `--image <local image>` (push an image you built), `--tag`, `--app`, `--name` (matchmaker name), `--no-matchmaker` (relay only), `--delete` (stop and delete the matchmaker). The same calls with curl:
+
+```bash
+AUTH="authorization: $EDGEGAP_API_TOKEN"; API=https://api.edgegap.com
+# registry + short-lived credentials (secret = docker password), then push
+curl -sX POST $API/v3/container-registry -H "$AUTH"
+curl -sX POST $API/v3/container-registry/short-lived-credentials -H "$AUTH" -H 'content-type: application/json' -d '{"label":"relay"}'
+docker login registry.edgegap.com --username <username> --password-stdin <<< "<secret>"
+docker push registry.edgegap.com/<project>/lightnet-relay:<tag>
+curl -sX DELETE $API/v3/container-registry/short-lived-credentials/<id> -H "$AUTH"
+# app and version
+curl -sX POST $API/v1/app -H "$AUTH" -H 'content-type: application/json' -d '{"name":"lightnet-relay","is_active":true,"image":"<base64 icon>"}'
+curl -sX POST $API/v1/app/lightnet-relay/version -H "$AUTH" -H 'content-type: application/json' -d '{"name":"<tag>","is_active":true,"docker_repository":"registry.edgegap.com","docker_image":"<project>/lightnet-relay","docker_tag":"<tag>","req_cpu":256,"req_memory":512,"req_video":0,"max_duration":30,"ports":[{"port":7777,"protocol":"TCP/UDP","to_check":true,"name":"relay"},{"port":7778,"protocol":"WS","to_check":true,"tls_upgrade":true,"name":"relay-ws"}]}'
+# matchmaker: config = matchmaker-config.json without "version", with application.name and version set
+curl -sX POST $API/v3/managed-services/matchmaking/instances -H "$AUTH" -H 'content-type: application/json' -d '{"name":"lightnet-relay","tier":"free","location":null,"service_version":"3.3.3","config":{...}}'
+curl -sX POST $API/v3/managed-services/matchmaking/instances/<id>/start -H "$AUTH"
+curl -s $API/v3/managed-services/matchmaking/instances/<id>/access -H "$AUTH"      # url + token
+```
+
+Then in `tanks/Assets/Tanks/Resources/TanksSettings.asset` turn on `useMatchmaker` and paste the matchmaker's **API URL** and **Auth Token** (the token is safe to ship in a game: it gives no access to the Edgegap account). Or, on the command line: `-matchmaker URL -matchmakerToken TOKEN`, and `-findMatch` to search at start. Prefer the dashboard? **Matchmaker > Create Matchmaker** takes the same `matchmaker-config.json`.
 
 The client uses the [Edgegap Unity SDK](https://github.com/edgegap/sdk-unity-sessions-matchmaker-server-browser) (`com.edgegap.unity-sdk`); the code is in `Assets/Tanks/Core/TanksMatchmaker.cs`.
 
@@ -193,6 +222,8 @@ Upstream LightNet assumed a server that can reach its clients directly. To run a
 - Each netcode's code is in its own assembly that references only that netcode, so each code generator only processes its own code.
 
 ## On Edgegap
+
+To host just the relay (room codes, no matchmaker), run `./scripts/edgegap-setup.sh --no-matchmaker`: it builds and pushes the image and creates the app version below. Then start a deployment from that version and pass `-relay <host>.pr.edgegap.net -relayPort <external port>`.
 
 The app version needs one port: 7777 with protocol `TCP/UDP` (two separate 7777 TCP and 7777 UDP entries are rejected as duplicates). Edgegap maps both protocols to the same external port, so clients pass it once: `-relay <host>.pr.edgegap.net -relayPort <external port>`. Edgegap's readiness check opens a TCP connection at start, which shows in the relay log as a peer that connects and leaves.
 
